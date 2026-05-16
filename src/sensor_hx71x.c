@@ -23,6 +23,10 @@ struct hx71x_adc {
     uint8_t flags;
     uint32_t rest_ticks;
     uint32_t last_error;
+    uint32_t ready_count, read_count, pending_overflow_count;
+    uint32_t desync_error_count, long_read_error_count;
+    uint32_t last_ready_clock, last_read_start_clock, last_read_ticks;
+    uint32_t max_ready_to_read_ticks, max_read_ticks;
     struct gpio_in dout; // pin used to receive data from the hx71x
     struct gpio_out sclk; // pin used to generate clock for the hx71x
     struct sensor_bulk sb;
@@ -39,6 +43,13 @@ enum {
 #define SAMPLE_ERROR_READ_TOO_LONG 1L << 30
 
 static struct task_wake wake_hx71x;
+
+struct hx71x_capture_diag {
+    uint32_t task_count, last_task_ticks, max_task_ticks;
+    uint32_t max_sensors_read;
+};
+
+static struct hx71x_capture_diag capture_diag;
 
 
 /****************************************************************
@@ -118,10 +129,13 @@ hx71x_event(struct timer *timer)
     uint8_t flags = hx71x->flags;
     if (flags & HX_PENDING) {
         hx71x->sb.possible_overflows++;
+        hx71x->pending_overflow_count++;
         hx71x->flags = HX_PENDING | HX_OVERFLOW;
         rest_ticks *= 4;
     } else if (hx71x_is_data_ready(hx71x)) {
         // New sample pending
+        hx71x->ready_count++;
+        hx71x->last_ready_clock = timer_read_time();
         hx71x->flags = HX_PENDING;
         sched_wake_task(&wake_hx71x);
         rest_ticks *= 8;
@@ -151,7 +165,19 @@ hx71x_read_adc(struct hx71x_adc *hx71x, uint8_t oid)
 {
     // Read from sensor
     uint_fast8_t gain_channel = hx71x->gain_channel;
+    uint32_t read_start = timer_read_time();
+    hx71x->read_count++;
+    hx71x->last_read_start_clock = read_start;
+    if (hx71x->last_ready_clock) {
+        uint32_t ready_to_read = read_start - hx71x->last_ready_clock;
+        if (ready_to_read > hx71x->max_ready_to_read_ticks)
+            hx71x->max_ready_to_read_ticks = ready_to_read;
+    }
     uint32_t adc = hx71x_raw_read(hx71x->dout, hx71x->sclk, 24 + gain_channel);
+    uint32_t read_ticks = timer_read_time() - read_start;
+    hx71x->last_read_ticks = read_ticks;
+    if (read_ticks > hx71x->max_read_ticks)
+        hx71x->max_read_ticks = read_ticks;
 
     // Clear pending flag (and note if an overflow occurred)
     irq_disable();
@@ -169,9 +195,11 @@ hx71x_read_adc(struct hx71x_adc *hx71x, uint8_t oid)
     if ((adc & extras_mask) != extras_mask) {
         // Transfer did not complete correctly
         hx71x->last_error = SAMPLE_ERROR_DESYNC;
+        hx71x->desync_error_count++;
     } else if (flags & HX_OVERFLOW) {
         // Transfer took too long
         hx71x->last_error = SAMPLE_ERROR_READ_TOO_LONG;
+        hx71x->long_read_error_count++;
     }
 
     // forever send errors until reset
@@ -262,6 +290,34 @@ command_query_hx71x_status(const uint32_t *args)
 DECL_COMMAND(command_query_hx71x_status, "query_hx71x_status oid=%c");
 
 void
+command_query_hx71x_stall_diag(uint32_t *args)
+{
+    uint8_t oid = args[0];
+    struct hx71x_adc *hx71x = oid_lookup(oid, command_config_hx71x);
+    sendf("hx71x_stall_diag oid=%c ready=%u reads=%u pending_overflows=%u"
+          " desync=%u long_read=%u max_ready_ticks=%u max_read_ticks=%u"
+          " last_ready_clock=%u last_read_clock=%u last_read_ticks=%u"
+          , oid, hx71x->ready_count, hx71x->read_count
+          , hx71x->pending_overflow_count, hx71x->desync_error_count
+          , hx71x->long_read_error_count, hx71x->max_ready_to_read_ticks
+          , hx71x->max_read_ticks, hx71x->last_ready_clock
+          , hx71x->last_read_start_clock, hx71x->last_read_ticks);
+}
+DECL_COMMAND_FLAGS(command_query_hx71x_stall_diag, HF_IN_SHUTDOWN,
+                   "query_hx71x_stall_diag oid=%c");
+
+void
+command_query_hx71x_capture_diag(uint32_t *args)
+{
+    sendf("hx71x_capture_diag tasks=%u last_ticks=%u max_ticks=%u"
+          " max_sensors=%u"
+          , capture_diag.task_count, capture_diag.last_task_ticks
+          , capture_diag.max_task_ticks, capture_diag.max_sensors_read);
+}
+DECL_COMMAND_FLAGS(command_query_hx71x_capture_diag, HF_IN_SHUTDOWN,
+                   "query_hx71x_capture_diag");
+
+void
 hx71x_attach_fusion(uint32_t *args)
 {
     struct hx71x_adc *hx71x = oid_lookup(args[0], command_config_hx71x);
@@ -277,12 +333,23 @@ hx71x_capture_task(void)
 {
     if (!sched_check_wake(&wake_hx71x))
         return;
+    uint32_t task_start = timer_read_time();
+    uint32_t sensors_read = 0;
     uint8_t oid;
     struct hx71x_adc *hx71x;
     foreach_oid(oid, hx71x, command_config_hx71x) {
-        if (hx71x->flags)
+        if (hx71x->flags) {
+            sensors_read++;
             hx71x_read_adc(hx71x, oid);
+        }
     }
     load_cell_fusion_process_updates();
+    uint32_t task_ticks = timer_read_time() - task_start;
+    capture_diag.task_count++;
+    capture_diag.last_task_ticks = task_ticks;
+    if (task_ticks > capture_diag.max_task_ticks)
+        capture_diag.max_task_ticks = task_ticks;
+    if (sensors_read > capture_diag.max_sensors_read)
+        capture_diag.max_sensors_read = sensors_read;
 }
 DECL_TASK(hx71x_capture_task);

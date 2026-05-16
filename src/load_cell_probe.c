@@ -48,6 +48,9 @@ struct load_cell_probe {
     struct timer time;
     uint32_t trigger_grams, trigger_ticks, last_sample_ticks, rest_ticks;
     uint32_t homing_start_time;
+    uint32_t sample_count, watchdog_tick_count, error_count;
+    uint32_t watchdog_error_count, max_sample_gap_ticks, last_watchdog_clock;
+    uint8_t max_watchdog_count, last_error_code;
     struct trsync *ts;
     int32_t safety_counts_min, safety_counts_max, tare_counts;
     uint8_t flags, trigger_reason, error_reason, watchdog_max
@@ -117,6 +120,10 @@ try_trigger(struct load_cell_probe *lcp, uint32_t ticks)
 void
 trigger_error(struct load_cell_probe *lcp, uint8_t error_code)
 {
+    lcp->error_count++;
+    lcp->last_error_code = error_code;
+    if (error_code == ERROR_WATCHDOG)
+        lcp->watchdog_error_count++;
     trsync_do_trigger(lcp->ts, lcp->error_reason + error_code);
 }
 
@@ -133,6 +140,12 @@ load_cell_probe_report_sample(struct load_cell_probe *lcp
 
     // save new sample
     uint32_t ticks = timer_read_time();
+    if (lcp->last_sample_ticks) {
+        uint32_t sample_gap = ticks - lcp->last_sample_ticks;
+        if (sample_gap > lcp->max_sample_gap_ticks)
+            lcp->max_sample_gap_ticks = sample_gap;
+    }
+    lcp->sample_count++;
     lcp->last_sample_ticks = ticks;
     lcp->watchdog_count = 0;
 
@@ -181,6 +194,10 @@ watchdog_event(struct timer *t)
         return SF_DONE;
     }
 
+    lcp->watchdog_tick_count++;
+    lcp->last_watchdog_clock = timer_read_time();
+    if (lcp->watchdog_count > lcp->max_watchdog_count)
+        lcp->max_watchdog_count = lcp->watchdog_count;
     if (lcp->watchdog_count > lcp->watchdog_max) {
         trigger_error(lcp, ERROR_WATCHDOG);
     }
@@ -275,6 +292,15 @@ command_load_cell_probe_home(uint32_t *args)
     lcp->rest_ticks = args[5];
     lcp->watchdog_max = args[6];
     lcp->watchdog_count = 0;
+    lcp->last_sample_ticks = 0;
+    lcp->sample_count = 0;
+    lcp->watchdog_tick_count = 0;
+    lcp->error_count = 0;
+    lcp->watchdog_error_count = 0;
+    lcp->max_sample_gap_ticks = 0;
+    lcp->last_watchdog_clock = 0;
+    lcp->max_watchdog_count = 0;
+    lcp->last_error_code = 0;
     lcp->time.func = watchdog_event;
     set_flag(FLAG_IS_HOMING, lcp);
     set_flag(FLAG_AWAIT_HOMING, lcp);
@@ -283,6 +309,24 @@ command_load_cell_probe_home(uint32_t *args)
 DECL_COMMAND(command_load_cell_probe_home,
              "load_cell_probe_home oid=%c trsync_oid=%c trigger_reason=%c"
              " error_reason=%c clock=%u rest_ticks=%u timeout=%u");
+
+void
+command_query_load_cell_probe_diag(uint32_t *args)
+{
+    uint8_t oid = args[0];
+    struct load_cell_probe *lcp = load_cell_probe_oid_lookup(oid);
+    sendf("load_cell_probe_diag oid=%c samples=%u watchdog_ticks=%u"
+          " errors=%u watchdog_errors=%u max_sample_gap=%u"
+          " max_watchdog=%c last_sample_clock=%u last_watchdog_clock=%u"
+          " last_error=%c"
+          , oid, lcp->sample_count, lcp->watchdog_tick_count
+          , lcp->error_count, lcp->watchdog_error_count
+          , lcp->max_sample_gap_ticks, lcp->max_watchdog_count
+          , lcp->last_sample_ticks, lcp->last_watchdog_clock
+          , lcp->last_error_code);
+}
+DECL_COMMAND_FLAGS(command_query_load_cell_probe_diag, HF_IN_SHUTDOWN,
+                   "query_load_cell_probe_diag oid=%c");
 
 void
 command_load_cell_probe_query_state(uint32_t *args)

@@ -80,6 +80,9 @@ class BatchBulkHelper:
         except self.printer.command_error as e:
             logging.exception("BatchBulkHelper stop callback error")
             del self.client_cbs[:]
+        except Exception:
+            logging.exception("BatchBulkHelper stop callback error")
+            del self.client_cbs[:]
         self.is_started = False
         if self.client_cbs:
             # New client started while in process of stopping
@@ -92,13 +95,22 @@ class BatchBulkHelper:
             logging.exception("BatchBulkHelper batch callback error")
             self._stop()
             return self.printer.get_reactor().NEVER
+        except Exception:
+            logging.exception("BatchBulkHelper batch callback error")
+            self._stop()
+            return self.printer.get_reactor().NEVER
         if not msg:
             return eventtime + self.batch_interval
         for client_cb in list(self.client_cbs):
-            res = client_cb(msg)
+            try:
+                res = client_cb(msg)
+            except Exception:
+                logging.exception("BatchBulkHelper client callback error")
+                res = False
             if not res:
                 # This client no longer needs updates - unregister it
-                self.client_cbs.remove(client_cb)
+                if client_cb in self.client_cbs:
+                    self.client_cbs.remove(client_cb)
                 if not self.client_cbs:
                     self._stop()
                     return self.printer.get_reactor().NEVER
@@ -142,12 +154,18 @@ class BulkDataQueue:
         # Measurement storage (accessed from background thread)
         self.lock = threading.Lock()
         self.raw_samples = []
+        self.received_messages = 0
+        self.received_bytes = 0
+        self.last_sequence = 0
         # Register callback with mcu
         mcu.register_response(self._handle_data, msg_name, oid)
 
     def _handle_data(self, params):
         with self.lock:
             self.raw_samples.append(params)
+            self.received_messages += 1
+            self.received_bytes += len(params.get("data", b""))
+            self.last_sequence = params.get("sequence", self.last_sequence)
 
     def pull_queue(self):
         with self.lock:
@@ -157,6 +175,15 @@ class BulkDataQueue:
 
     def clear_queue(self):
         self.pull_queue()
+
+    def get_debug_status(self):
+        with self.lock:
+            return {
+                "received_messages": self.received_messages,
+                "received_bytes": self.received_bytes,
+                "last_sequence": self.last_sequence,
+                "queued_messages": len(self.raw_samples),
+            }
 
 
 ######################################################################
@@ -269,6 +296,16 @@ class FixedFreqReader:
 
     def get_last_overflows(self):
         return self.last_overflows
+
+    def get_debug_status(self):
+        if self.bulk_queue is None:
+            return {}
+        status = self.bulk_queue.get_debug_status()
+        status.update({
+            "last_sequence_seen": self.last_sequence,
+            "last_overflows": self.last_overflows,
+        })
+        return status
 
     def _clear_duration_filter(self):
         self.max_query_duration = 1 << 31
